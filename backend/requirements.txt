@@ -1,0 +1,10 @@
+fastapi 
+uvicorn 
+python-multipart 
+openai 
+pypdf
+ollama
+groq
+google-api-python-client
+google-auth-httplib2
+google-auth-oauthlib
