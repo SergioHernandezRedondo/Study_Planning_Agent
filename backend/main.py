@@ -1,21 +1,28 @@
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 from pathlib import Path
 import shutil
 import os
 import traceback
 
-from llm import extract_topics, generate_study_plan
-from parser import extract_text_from_file
-
-from google_calendar import (
-    authenticate_google,
-    create_calendar_event
+from llm import (
+    extract_topics,
+    generate_study_plan,
+    parse_constraints,
+    schedule_study_plan
 )
 
+from parser import extract_text_from_file
+from google_calendar import (
+    authenticate_google,
+    create_calendar_event,
+    create_quiz_file,
+    
+    upload_to_drive
+)
 UPLOAD_DIR = "uploads"
-
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 app = FastAPI()
@@ -27,16 +34,30 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+# -----------------------------
+# MAIN PIPELINE
+# -----------------------------
+
 @app.post("/process")
-async def process_files(files: list[UploadFile] = File(...)):
+async def process_files(
+    files: list[UploadFile] = File(...),
+    constraints: str = Form(default="")
+):
+
     processed_files = []
     rejected_files = []
     all_topics = []
 
-    for file in files:
-        extension = Path(file.filename).suffix.lower()
+    # -------------------------
+    # 1. FILE INGESTION
+    # -------------------------
 
-        if extension not in [".pdf", ".md", ".txt"]:
+    for file in files:
+
+        ext = Path(file.filename).suffix.lower()
+
+        if ext not in [".pdf", ".md", ".txt"]:
             rejected_files.append(file.filename)
             continue
 
@@ -50,7 +71,6 @@ async def process_files(files: list[UploadFile] = File(...)):
 
             topics = extract_topics(text)
 
-            # 🔥 IMPORTANTE: aplanar estructura
             for t in topics["topics"]:
                 all_topics.append({
                     "name": t["name"],
@@ -61,29 +81,89 @@ async def process_files(files: list[UploadFile] = File(...)):
 
             processed_files.append(file.filename)
 
-        except Exception as e:
-            print("\n🔥 FULL ERROR TRACE:")
+        except Exception:
+            print("\n🔥 ERROR:")
             traceback.print_exc()
-            rejected_files.append(f"{file.filename}: {str(e)}")
+            rejected_files.append(file.filename)
+
+    # -------------------------
+    # 2. STUDY PLAN
+    # -------------------------
 
     study_plan = generate_study_plan(all_topics)
 
-    print(study_plan)
+    # -------------------------
+    # 3. CONSTRAINTS (NATURAL LANGUAGE)
+    # -------------------------
+
+    parsed_constraints = {}
     
-    service = authenticate_google()
+    if constraints:
+        parsed_constraints = parse_constraints(constraints)
+    print("Parsed constraints:", parsed_constraints)
 
-    for day_data in study_plan["study_plan"]:
+    # -------------------------
+    # 4. SCHEDULING
+    # -------------------------
 
-        topic = ", ".join(day_data["topics"])
+    calendar = schedule_study_plan(
+        study_plan=study_plan,
+        constraints=parsed_constraints
+    )
+    for i, day in enumerate(calendar["calendar"]):
+        day["quiz"] = study_plan["study_plan"][i]["quiz"]
+    print("Generated calendar:", calendar)
 
-        create_calendar_event(
-            service,
-            topic,
-            day_data["day"]
-        )
+    # -------------------------
+    # 5. RESPONSE
+    # -------------------------
 
     return {
         "processed_files": processed_files,
         "rejected_files": rejected_files,
-        "results": study_plan
+        "topics": all_topics,
+        "study_plan": study_plan,
+        "calendar": calendar,
+        "constraints": parsed_constraints
+    }
+
+class CalendarRequest(BaseModel):
+    calendar: list
+
+@app.post("/sync-calendar")
+async def sync_calendar(data: CalendarRequest):
+
+    calendar_service, drive_service = authenticate_google()
+
+    results = []
+
+    for item in data.calendar:
+
+        # 1. Crear archivo local con quiz
+        filepath = create_quiz_file(
+            topic=item["topics"],
+            quiz=item.get("quiz", []),
+            day=item.get("day", 0)
+        )
+
+        # 2. Subir a Drive
+        drive_link = upload_to_drive(drive_service, filepath)
+
+        # 3. Crear evento en Calendar
+        event = create_calendar_event(
+            calendar_service,
+            datetime_str=item["datetime"],
+            topics=item["topics"],
+            drive_link=drive_link,
+            quiz=item.get("quiz", [])
+        )
+
+        results.append({
+            "event_id": event["id"],
+            "drive_link": drive_link
+        })
+
+    return {
+        "status": "success",
+        "results": results
     }
